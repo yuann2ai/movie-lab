@@ -28,6 +28,19 @@ git merge master
 
 `CLAUDE.md`가 이미 있으면 충돌이 난다 → 프로젝트 쪽 내용을 살리고 맨 위에 `@common/SESSION_RULES.md` 한 줄을 넣어 해결.
 
+## 새 PC 환경 설정 (전역 스킬)
+
+저장소 밖(`~/.claude`, `~/.agents`)에 설치되므로 PC마다 한 번 실행. 설치 후 새 세션부터 적용.
+
+```powershell
+uv tool install graphifyy; graphify install                  # /graphify 스킬 (전역) + ~/.claude/CLAUDE.md 3줄 생성
+npx -y skills add vercel-labs/skills --skill find-skills -g -y   # find-skills (Snyk Med Risk 경고 1건 있음)
+npx -y skills add heygen-com/hyperframes -g -y                   # HyperFrames (HTML→MP4) 스킬 묶음 10개
+```
+
+- 필요: Python 3.11.5–3.14, `uv`, Node (HyperFrames는 22+), HyperFrames 렌더링에는 FFmpeg
+- 그래프는 프로젝트별: 원하는 워크트리에서 `/graphify .` → `graphify-out/` 생성 (커밋 여부는 프로젝트마다 결정)
+
 ## 잘못 만든 워크트리 지우기
 
 Orca 사이드바 우클릭으로 안 지워지면 CLI로 (워크트리 안에서 실행 중인 에이전트 세션·터미널을 먼저 닫을 것):
