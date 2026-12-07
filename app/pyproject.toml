@@ -1,0 +1,13 @@
+[project]
+name = "movie-lab"
+version = "0.1.0"
+description = "yt-dlp 기반 로컬 영상 다운로드 웹 도구"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "yt-dlp[default]>=2026.12.6",  # certifi·requests·websockets 등 권장 의존성 포함
+]
+
+[tool.uv]
+package = false

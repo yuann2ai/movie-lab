@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>movie-lab</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --surface: #ffffff; --surface-2: #efefec; --line: #dddcd6;
+    --text: #1d1d1b; --muted: #6b6a64; --accent: #d9480f; --accent-ink: #ffffff;
+    --ok: #2b8a3e; --err: #c92a2a; --bar: #e8e7e2;
+    --radius: 10px; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413; --surface: #1d1d1b; --surface-2: #262624; --line: #34342f;
+      --text: #ecebe6; --muted: #9a998f; --accent: #ff7a3d; --accent-ink: #141413;
+      --ok: #69db7c; --err: #ff8787; --bar: #2e2e2a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, "Segoe UI", "Malgun Gothic", sans-serif;
+  }
+  main { max-width: 880px; margin: 0 auto; padding: 32px 16px 64px; }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 20px; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: -0.02em; }
+  h1 b { color: var(--accent); }
+  header span { color: var(--muted); font-size: 13px; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+       margin: 32px 0 10px; display: flex; justify-content: space-between; align-items: center; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+
+  form { display: flex; gap: 8px; }
+  input[type=url] {
+    flex: 1; min-width: 0; padding: 12px 14px; font: inherit; color: inherit;
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  }
+  input[type=url]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  button {
+    font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--surface-2); color: var(--text); padding: 8px 14px;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 4px 8px; }
+  button.ghost:hover { color: var(--text); background: var(--surface-2); }
+  .msg { margin-top: 10px; color: var(--err); font-size: 14px; white-space: pre-wrap; }
+
+  #info { display: none; margin-top: 16px; padding: 16px; gap: 16px; }
+  #info.show { display: grid; grid-template-columns: 200px 1fr; }
+  #info img { width: 100%; aspect-ratio: 16/9; object-fit: cover; border-radius: 8px; background: var(--surface-2); }
+  #info .title { font-weight: 600; font-size: 16px; margin: 0 0 4px; word-break: break-word; }
+  #info .meta { color: var(--muted); font-size: 13px; margin-bottom: 12px; }
+  .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .opts label {
+    border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; cursor: pointer;
+    display: flex; flex-direction: column; line-height: 1.25;
+  }
+  .opts label small { color: var(--muted); font-size: 11px; }
+  .opts input { display: none; }
+  .opts input:checked + label { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  @media (max-width: 560px) { #info.show { grid-template-columns: 1fr; } }
+
+  .list { list-style: none; margin: 0; padding: 0; }
+  .list li { padding: 12px 14px; border-top: 1px solid var(--line); }
+  .list li:first-child { border-top: 0; }
+  .empty { color: var(--muted); padding: 14px; font-size: 14px; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub { color: var(--muted); font-size: 12px; font-family: var(--mono); margin-top: 4px; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--surface-2); color: var(--muted); white-space: nowrap; }
+  .badge.done { color: var(--ok); } .badge.error { color: var(--err); }
+  .badge.downloading, .badge.processing { color: var(--accent); }
+  .bar { height: 6px; background: var(--bar); border-radius: 99px; overflow: hidden; margin-top: 8px; }
+  .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .bar.indet i { width: 30%; animation: slide 1.2s infinite ease-in-out; }
+  @keyframes slide { from { margin-left: -30%; } to { margin-left: 100%; } }
+  .err { color: var(--err); font-size: 13px; margin-top: 6px; white-space: pre-wrap; word-break: break-word; }
+
+  #player { display: none; margin-top: 10px; }
+  #player.show { display: block; }
+  #player video, #player audio { width: 100%; max-height: 70vh; border-radius: 8px; background: #000; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>movie<b>-</b>lab</h1>
+    <span>yt-dlp 로컬 다운로드 도구</span>
+  </header>
+
+  <form id="form">
+    <input id="url" type="url" required placeholder="영상 페이지 주소 (예: https://www.dailymotion.com/video/...)" autocomplete="off">
+    <button class="primary" id="lookup">조회</button>
+  </form>
+  <div class="msg" id="msg"></div>
+
+  <section id="info" class="card">
+    <img id="thumb" alt="">
+    <div>
+      <p class="title" id="title"></p>
+      <div class="meta" id="meta"></div>
+      <div class="opts" id="opts"></div>
+      <button class="primary" id="go">다운로드</button>
+    </div>
+  </section>
+
+  <h2>작업 <button class="ghost" id="clear">끝난 작업 지우기</button></h2>
+  <div class="card"><ul class="list" id="jobs"></ul></div>
+
+  <h2>받은 파일 <button class="ghost" id="refresh">새로고침</button></h2>
+  <div class="card">
+    <ul class="list" id="files"></ul>
+  </div>
+  <div id="player" class="card" style="padding:10px"></div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const mb = (n) => n == null ? "?" : (n / 1048576).toFixed(1) + "MB";
+const dur = (s) => s == null ? "" : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+const STATUS = { queued: "대기", downloading: "받는 중", processing: "후처리", done: "완료", error: "오류", cancelled: "취소됨" };
+let current = null;
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.detail || res.statusText);
+  return body;
+}
+
+$("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("msg").textContent = ""; $("info").classList.remove("show");
+  $("lookup").disabled = true; $("lookup").textContent = "조회 중…";
+  try {
+    current = await api("/api/info", { method: "POST", body: JSON.stringify({ url: $("url").value }) });
+    $("thumb").src = current.thumbnail || "";
+    $("title").textContent = current.title;
+    $("meta").textContent = [current.extractor, current.uploader, dur(current.duration)].filter(Boolean).join(" · ");
+    $("opts").innerHTML = current.options.map((o, i) => `
+      <input type="radio" name="opt" id="o${i}" value="${esc(o.key)}" ${i === 0 ? "checked" : ""}>
+      <label for="o${i}">${esc(o.label)}<small>${esc(o.detail)}</small></label>`).join("");
+    $("info").classList.add("show");
+  } catch (err) {
+    $("msg").textContent = err.message;
+  } finally {
+    $("lookup").disabled = false; $("lookup").textContent = "조회";
+  }
+});
+
+$("go").addEventListener("click", async () => {
+  if (!current) return;
+  const option = document.querySelector("input[name=opt]:checked").value;
+  try {
+    await api("/api/jobs", { method: "POST", body: JSON.stringify({ url: current.webpage_url, option, title: current.title }) });
+  } catch (err) { $("msg").textContent = err.message; }
+});
+
+function renderJobs(jobs) {
+  if (!jobs.length) { $("jobs").innerHTML = `<li class="empty">아직 작업이 없습니다.</li>`; return; }
+  $("jobs").innerHTML = jobs.map((j) => {
+    const pct = j.total ? Math.min(100, (j.downloaded / j.total) * 100) : null;
+    const active = j.status === "downloading" || j.status === "processing" || j.status === "queued";
+    const sub = [
+      j.stage,
+      j.fragments && `조각 ${j.fragments}`,
+      j.status === "downloading" && j.downloaded > 0 && `${mb(j.downloaded)} / ${mb(j.total)}`,
+      j.speed && `${(j.speed / 1048576).toFixed(2)}MB/s`,
+      j.eta != null && j.status === "downloading" && `남은 ${j.eta}s`,
+      j.filename,
+    ].filter(Boolean).join(" · ");
+    return `<li>
+      <div class="row">
+        <span class="badge ${j.status}">${STATUS[j.status] || j.status}</span>
+        <span class="name" title="${esc(j.url)}">${esc(j.title || j.url)}</span>
+        ${active ? `<button class="ghost" data-cancel="${j.id}">취소</button>` : ""}
+      </div>
+      ${sub ? `<div class="sub">${esc(sub)}</div>` : ""}
+      ${active ? `<div class="bar ${pct == null ? "indet" : ""}"><i style="width:${pct ?? 30}%"></i></div>` : ""}
+      ${j.error ? `<div class="err">${esc(j.error)}</div>` : ""}
+    </li>`;
+  }).join("");
+}
+
+$("jobs").addEventListener("click", (e) => {
+  const id = e.target.dataset.cancel;
+  if (id) api(`/api/jobs/${id}/cancel`, { method: "POST" });
+});
+$("clear").addEventListener("click", () => api("/api/jobs", { method: "DELETE" }));
+
+async function loadFiles() {
+  const files = await api("/api/files");
+  if (!files.length) { $("files").innerHTML = `<li class="empty">movies/ 폴더가 비어 있습니다.</li>`; return; }
+  $("files").innerHTML = files.map((f) => {
+    const u = "/files/" + encodeURIComponent(f.name);
+    return `<li><div class="row">
+      <span class="name" title="${esc(f.name)}">${esc(f.name)}</span>
+      <span class="badge">${mb(f.size)}</span>
+      <button class="ghost" data-play="${esc(u)}" data-kind="${f.kind}">재생</button>
+      <a href="${esc(u)}?download=true"><button class="ghost">저장</button></a>
+      <button class="ghost" data-del="${esc(f.name)}">삭제</button>
+    </div></li>`;
+  }).join("");
+}
+
+$("files").addEventListener("click", async (e) => {
+  const t = e.target;
+  if (t.dataset.play) {
+    const tag = t.dataset.kind === "audio" ? "audio" : "video";
+    $("player").innerHTML = `<${tag} src="${t.dataset.play}" controls autoplay></${tag}>`;
+    $("player").classList.add("show");
+    $("player").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } else if (t.dataset.del && confirm(`삭제할까요?\n${t.dataset.del}`)) {
+    await api("/api/files/" + encodeURIComponent(t.dataset.del), { method: "DELETE" });
+    $("player").classList.remove("show"); $("player").innerHTML = "";
+    loadFiles();
+  }
+});
+$("refresh").addEventListener("click", loadFiles);
+
+// 작업 상태 실시간 수신 — 완료된 작업이 새로 생기면 파일 목록도 갱신
+let doneCount = -1;
+const es = new EventSource("/api/events");
+es.onmessage = (e) => {
+  const jobs = JSON.parse(e.data);
+  renderJobs(jobs);
+  const d = jobs.filter((j) => j.status === "done").length;
+  if (d !== doneCount) { doneCount = d; loadFiles(); }
+};
+loadFiles();
+</script>
+</body>
+</html>
