@@ -8,6 +8,8 @@ import asyncio
 import gc
 import json
 import re
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -17,19 +19,23 @@ from pathlib import Path
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 MOVIES = (ROOT.parent / "movies").resolve()
+WORK = MOVIES / ".work"  # 변환 전 원본을 잠시 두는 곳
 MOVIES.mkdir(exist_ok=True)
 
 HOST, PORT = "127.0.0.1", 8765
 MEDIA_EXT = {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".opus", ".ogg", ".wav"}
 # 해상도를 넣어야 같은 영상을 다른 화질로 받을 때 "이미 받음"으로 건너뛰지 않는다
-OUT_TEMPLATE = "%(title).80B [%(id)s] %(resolution)s.%(ext)s"
+OUT_TEMPLATE = "%(title).80B [%(id)s] %(resolution|source)s.%(ext)s"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# 화질 단계 (짧은 변 기준 픽셀). 중화질 = 원본보다 한 단계 아래, 저화질 = 두 단계 아래
+TIERS = [2160, 1440, 1080, 720, 480, 360, 240, 144]
+PRESETS = {"medium": (1, "중화질"), "low": (2, "저화질")}
 
 app = FastAPI(title="movie-lab")
 executor = ThreadPoolExecutor(max_workers=2)  # 동시에 받는 작업 수
@@ -52,17 +58,138 @@ def clean_error(e: Exception) -> str:
     return msg.removeprefix("ERROR: ").strip()
 
 
-def selector_for(option: str) -> tuple[str, list[dict]]:
-    """화면에서 고른 옵션 → (yt-dlp 포맷 선택식, 후처리기 목록)."""
-    if option == "best":
-        return "bv*+ba/b", []
+def extract(url: str) -> dict:
+    with yt_dlp.YoutubeDL(base_opts()) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("_type") == "playlist":
+        raise HTTPException(400, "재생목록 주소입니다. 영상 하나의 주소를 넣어 주세요.")
+    return info
+
+
+# ------------------------------------------------------------ 화질 계획 ----
+
+def short_side(f: dict) -> int | None:
+    w, h = f.get("width"), f.get("height")
+    return min(w, h) if w and h else h
+
+
+def video_levels(info: dict) -> list[dict]:
+    """해상도(높이)별로 비트레이트가 가장 높은 영상 포맷 하나씩, 높은 화질 순."""
+    by_height: dict[int, dict] = {}
+    for f in info.get("formats") or []:
+        h = f.get("height")
+        if not h or f.get("vcodec") == "none":
+            continue
+        cur = by_height.get(h)
+        if cur is None or (f.get("tbr") or 0) > (cur.get("tbr") or 0):
+            by_height[h] = f
+    return [by_height[h] for h in sorted(by_height, reverse=True)]
+
+
+def tier_down(s: int, steps: int) -> int | None:
+    """짧은 변 s에서 표준 단계로 steps만큼 내려간 값 (576 → 1단계 480, 2단계 360)."""
+    lower = [t for t in TIERS if t < s * 0.95]
+    return lower[steps - 1] if len(lower) >= steps else None
+
+
+def fmt_for(f: dict) -> str:
+    """포맷 하나를 고르는 선택식. 소리가 없는 영상 포맷이면 가장 좋은 소리를 붙인다."""
+    fid = f["format_id"]
+    if f.get("acodec") and f["acodec"] != "none":
+        return fid
+    return f"{fid}+ba/{fid}"
+
+
+def res_label(f: dict) -> str:
+    return f"{f['width']}×{f['height']}" if f.get("width") else f"{f['height']}p"
+
+
+def size_label(f: dict, duration) -> str | None:
+    size = f.get("filesize") or f.get("filesize_approx")
+    if not size and f.get("tbr") and duration:  # HLS는 비트레이트×길이로 추정
+        size = f["tbr"] * 1000 / 8 * duration
+    return f"~{size / 1048576:.1f}MB" if size else None
+
+
+def plan(info: dict, option: str) -> dict:
+    """옵션 → 받는 방법.
+
+    format: yt-dlp 포맷 선택식
+    target: 받은 뒤 ffmpeg로 줄일 짧은 변 픽셀 (None이면 변환 없음)
+    steps:  원본 해상도를 몰라서 받은 뒤 확인하고 steps 단계 내려 변환
+    """
     if option == "audio":
-        return "ba/b", [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3"}]
+        return {"format": "ba/b", "audio": True, "detail": "mp3"}
+    if option == "best":
+        levels = video_levels(info)
+        return {"format": "bv*+ba/b", "detail": res_label(levels[0]) if levels else "원본 그대로"}
+
     m = re.fullmatch(r"h(\d{2,5})", option)
     if m:
-        h = m.group(1)
-        return f"bv*[height<={h}]+ba/b[height<={h}]/b", []
-    raise HTTPException(400, f"알 수 없는 옵션: {option}")
+        f = next((f for f in video_levels(info) if f["height"] == int(m.group(1))), None)
+        if not f:
+            raise HTTPException(400, f"{m.group(1)}p 포맷이 없습니다.")
+        return {"format": fmt_for(f), "detail": res_label(f)}
+
+    if option not in PRESETS:
+        raise HTTPException(400, f"알 수 없는 옵션: {option}")
+    steps, _ = PRESETS[option]
+    levels = video_levels(info)
+    if not levels:  # 해상도 정보가 없는 주소 (m3u8 직접 입력 등)
+        return {"format": "bv*+ba/b", "steps": steps,
+                "detail": f"원본보다 {'한' if steps == 1 else '두'} 단계 낮게 변환"}
+
+    target = tier_down(short_side(levels[0]), steps)
+    if target is None:
+        return {"format": None, "detail": "원본이 이미 낮은 화질"}
+    # 사이트가 그 단계에 가까운 화질을 주면 그대로 받는다
+    for f in levels:
+        s = short_side(f)
+        if target * 0.75 <= s <= target * 1.05:
+            return {"format": fmt_for(f), "detail": res_label(f)}
+    # 없으면 목표보다 크면서 가장 작은 화질을 받아 줄인다
+    src = min((f for f in levels if short_side(f) >= target), key=short_side, default=levels[0])
+    return {"format": fmt_for(src), "target": target, "detail": f"{target}p로 변환"}
+
+
+# ------------------------------------------------------------ 미리보기 ----
+
+previews: dict[str, dict] = {}  # 썸네일이 없는 영상: 토큰 → 프레임을 뽑을 스트림 정보
+
+
+def preview_token(info: dict) -> str | None:
+    cands = [f for f in info.get("formats") or [] if f.get("url") and f.get("vcodec") != "none"]
+    if not cands:
+        return None
+    token = uuid.uuid4().hex[:12]
+    dur = info.get("duration") or 0
+    previews[token] = {
+        "url": cands[-1]["url"],  # yt-dlp는 포맷을 낮은→높은 화질 순으로 정렬해 둔다
+        "headers": cands[-1].get("http_headers") or {},
+        "seek": min(10.0, dur / 10) if dur else 0,
+    }
+    return token
+
+
+@app.get("/api/preview/{token}")
+def preview(token: str):
+    p = previews.get(token)
+    if not p:
+        raise HTTPException(404)
+    if "jpg" not in p:
+        headers = "".join(f"{k}: {v}\r\n" for k, v in p["headers"].items())
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(p["seek"])]
+        if headers:
+            cmd += ["-headers", headers]
+        cmd += ["-i", p["url"], "-frames:v", "1", "-vf", "scale=480:-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1"]
+        try:
+            out = subprocess.run(cmd, capture_output=True, timeout=40).stdout
+        except subprocess.TimeoutExpired:
+            out = b""
+        if not out:
+            raise HTTPException(404, "미리보기를 만들 수 없습니다.")
+        p["jpg"] = out
+    return Response(p["jpg"], media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
 
 # ------------------------------------------------------------ 정보 조회 ----
@@ -74,49 +201,41 @@ class InfoReq(BaseModel):
 @app.post("/api/info")
 def info(req: InfoReq):
     try:
-        with yt_dlp.YoutubeDL(base_opts()) as ydl:
-            data = ydl.extract_info(req.url.strip(), download=False)
+        data = extract(req.url.strip())
     except yt_dlp.utils.DownloadError as e:
         raise HTTPException(400, clean_error(e))
 
-    if data.get("_type") == "playlist":
-        raise HTTPException(400, "재생목록 주소입니다. 영상 하나의 주소를 넣어 주세요.")
+    dur = data.get("duration")
+    options = []
+    for key, label in [("best", "최고 화질"), ("medium", "중화질"), ("low", "저화질"), ("audio", "소리만")]:
+        p = plan(data, key)
+        options.append({"key": key, "label": label, "detail": p["detail"], "disabled": p["format"] is None})
 
-    # 화질(세로 픽셀)별로 가장 비트레이트가 높은 포맷 하나씩
-    by_height: dict[int, dict] = {}
-    for f in data.get("formats") or []:
-        h = f.get("height")
-        if not h or f.get("vcodec") == "none":
-            continue
-        cur = by_height.get(h)
-        if cur is None or (f.get("tbr") or 0) > (cur.get("tbr") or 0):
-            by_height[h] = f
+    levels = video_levels(data)
+    resolutions = [{
+        "key": f"h{f['height']}",
+        "label": res_label(f),
+        "detail": " · ".join(x for x in [
+            f.get("ext"),
+            f"{round(f['tbr'])}kbps" if f.get("tbr") else None,
+            size_label(f, dur),
+        ] if x),
+    } for f in levels] if len(levels) >= 2 else []
 
-    options = [{"key": "best", "label": "최고 화질", "detail": "자동 선택"}]
-    for h, f in sorted(by_height.items(), reverse=True):
-        size = f.get("filesize") or f.get("filesize_approx")
-        if not size and f.get("tbr") and data.get("duration"):  # HLS는 비트레이트×길이로 추정
-            size = f["tbr"] * 1000 / 8 * data["duration"]
-        options.append({
-            "key": f"h{h}",
-            "label": f"{f.get('width') or '?'}×{h}",
-            "detail": " · ".join(x for x in [
-                f.get("ext"),
-                f"{round(f['tbr'])}kbps" if f.get("tbr") else None,
-                f"~{size / 1048576:.1f}MB" if size else None,
-            ] if x),
-        })
-    options.append({"key": "audio", "label": "소리만", "detail": "mp3"})
+    thumb = data.get("thumbnail")
+    if not thumb and (tok := preview_token(data)):
+        thumb = f"/api/preview/{tok}"
 
     return {
         "id": data.get("id"),
         "title": data.get("title"),
         "uploader": data.get("uploader") or data.get("channel"),
-        "duration": data.get("duration"),
-        "thumbnail": data.get("thumbnail"),
+        "duration": dur,
+        "thumbnail": thumb,
         "extractor": data.get("extractor_key") or data.get("extractor"),
         "webpage_url": data.get("webpage_url") or req.url,
         "options": options,
+        "resolutions": resolutions,
     }
 
 
@@ -132,6 +251,7 @@ class Job:
     stage: str = ""
     downloaded: int = 0
     total: int | None = None
+    percent: float | None = None
     speed: float | None = None
     eta: int | None = None
     fragments: str | None = None
@@ -141,11 +261,12 @@ class Job:
     created: float = field(default_factory=time.time)
     cancel: bool = False
     targets: set[str] = field(default_factory=set)  # 이 작업이 쓰는 파일 이름들
+    proc: subprocess.Popen | None = None  # 변환 중인 ffmpeg
 
     def public(self) -> dict:
         d = dict(self.__dict__)
-        d.pop("cancel")
-        d.pop("targets")
+        for k in ("cancel", "targets", "proc"):
+            d.pop(k)
         return d
 
 
@@ -163,7 +284,7 @@ def touch(job: Job | None = None, **kw):
         state_version += 1
 
 
-def cleanup_partials(targets: set[str], tries: int = 5):
+def cleanup_partials(folder: Path, targets: set[str], tries: int = 5):
     """취소한 작업이 쓰던 임시 파일(<대상>.part, .part-FragN.part, .ytdl)만 정리.
 
     같은 영상을 다른 옵션으로 받는 작업이 동시에 돌 수 있으므로 영상 ID가 아니라
@@ -173,14 +294,55 @@ def cleanup_partials(targets: set[str], tries: int = 5):
     gc.collect()  # 예외 추적 정보에 묶인 파일 핸들 해제 유도
     left = False
     for name in targets:
-        for p in MOVIES.iterdir():
+        for p in folder.iterdir() if folder.exists() else []:
             if p.name.startswith(name) and (".part" in p.name[len(name):] or p.name == name + ".ytdl"):
                 try:
                     p.unlink(missing_ok=True)
                 except OSError:
                     left = True
     if left and tries > 1:
-        threading.Timer(2.0, cleanup_partials, (targets, tries - 1)).start()
+        threading.Timer(2.0, cleanup_partials, (folder, targets, tries - 1)).start()
+
+
+def probe(path: Path) -> dict:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height:format=duration", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    d = json.loads(out)
+    s = (d.get("streams") or [{}])[0]
+    return {"width": s.get("width"), "height": s.get("height"),
+            "duration": float(d.get("format", {}).get("duration") or 0)}
+
+
+def transcode(job: Job, src: Path, dst: Path, target: int, meta: dict):
+    """ffmpeg로 짧은 변을 target 픽셀로 줄인다. 진행률은 -progress 출력으로 계산."""
+    vf = f"scale={target}:-2" if meta["width"] < meta["height"] else f"scale=-2:{target}"
+    tmp = dst.with_name(dst.stem + ".converting.mp4")
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-vf", vf,
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+           "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+           "-progress", "pipe:1", "-nostats", str(tmp)]
+    touch(job, status="processing", stage=f"{target}p로 변환", percent=0, speed=None, eta=None, fragments=None)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    job.proc = proc
+    for line in proc.stdout:
+        if line.startswith("out_time_us=") and meta["duration"]:
+            try:
+                sec = int(line.split("=", 1)[1]) / 1e6
+            except ValueError:
+                continue
+            touch(job, percent=min(100.0, sec / meta["duration"] * 100))
+    proc.wait()
+    job.proc = None
+    if job.cancel:
+        tmp.unlink(missing_ok=True)
+        raise yt_dlp.utils.DownloadCancelled()
+    if proc.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("ffmpeg 변환 실패: " + proc.stderr.read().strip()[-500:])
+    tmp.replace(dst)
 
 
 def run_job(job: Job):
@@ -193,66 +355,108 @@ def run_job(job: Job):
 def _run_job(job: Job):
     if job.cancel:  # 대기 중에 취소됨
         return
-    fmt, pps = selector_for(job.option)
-
-    def on_progress(d: dict):
-        if job.cancel:
-            raise yt_dlp.utils.DownloadCancelled()
-        info = d.get("info_dict") or {}
-        if d.get("filename"):
-            job.targets.add(Path(d["filename"]).name)
-        if d["status"] == "downloading":
-            fi, fc = d.get("fragment_index"), d.get("fragment_count")
-            touch(
-                job,
-                status="downloading",
-                video_id=info.get("id") or job.video_id,
-                title=info.get("title") or job.title,
-                stage=info.get("format_id") or "",
-                downloaded=d.get("downloaded_bytes") or 0,
-                total=d.get("total_bytes") or d.get("total_bytes_estimate"),
-                speed=d.get("speed"),
-                eta=d.get("eta"),
-                fragments=f"{fi}/{fc}" if fc else None,
-            )
-        elif d["status"] == "finished":
-            touch(job, stage=f"{info.get('format_id', '')} 받기 완료", speed=None, eta=None)
-
-    def on_postprocess(d: dict):
-        if d["status"] == "started":
-            touch(job, status="processing", stage=d.get("postprocessor") or "후처리")
-
-    opts = base_opts() | {
-        "format": fmt,
-        "paths": {"home": str(MOVIES)},
-        "outtmpl": OUT_TEMPLATE.replace("%(resolution)s", "audio") if job.option == "audio" else OUT_TEMPLATE,
-        "merge_output_format": "mp4",
-        "postprocessors": pps,
-        "progress_hooks": [on_progress],
-        "postprocessor_hooks": [on_postprocess],
-    }
-
     touch(job, status="downloading", stage="정보 가져오는 중")
+    work_dir: Path | None = None
     try:
+        info = extract(job.url)
+        p = plan(info, job.option)
+        if p["format"] is None:
+            raise RuntimeError(p["detail"])
+        converts = "target" in p or "steps" in p
+        work_dir = WORK / job.id if converts else None
+
+        def on_progress(d: dict):
+            if job.cancel:
+                raise yt_dlp.utils.DownloadCancelled()
+            inf = d.get("info_dict") or {}
+            if d.get("filename"):
+                job.targets.add(Path(d["filename"]).name)
+            if d["status"] == "downloading":
+                done, total = d.get("downloaded_bytes") or 0, d.get("total_bytes") or d.get("total_bytes_estimate")
+                fi, fc = d.get("fragment_index"), d.get("fragment_count")
+                touch(
+                    job,
+                    status="downloading",
+                    video_id=inf.get("id") or job.video_id,
+                    title=inf.get("title") or job.title,
+                    stage=inf.get("format_id") or "",
+                    downloaded=done,
+                    total=total,
+                    percent=done / total * 100 if total else None,
+                    speed=d.get("speed"),
+                    eta=d.get("eta"),
+                    fragments=f"{fi}/{fc}" if fc else None,
+                )
+            elif d["status"] == "finished":
+                touch(job, stage=f"{inf.get('format_id', '')} 받기 완료", speed=None, eta=None)
+
+        def on_postprocess(d: dict):
+            if d["status"] == "started":
+                touch(job, status="processing", stage=d.get("postprocessor") or "후처리", percent=None)
+
+        if p.get("audio"):
+            outtmpl = OUT_TEMPLATE.replace("%(resolution|source)s", "audio")
+        elif converts:
+            outtmpl = "source.%(ext)s"
+        else:
+            outtmpl = OUT_TEMPLATE
+        opts = base_opts() | {
+            "format": p["format"],
+            "paths": {"home": str(work_dir or MOVIES)},
+            "outtmpl": outtmpl,
+            "merge_output_format": "mp4",
+            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3"}] if p.get("audio") else [],
+            "progress_hooks": [on_progress],
+            "postprocessor_hooks": [on_postprocess],
+        }
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(job.url, download=True)
-        path = None
-        for rd in info.get("requested_downloads") or []:
-            if rd.get("filepath"):
-                path = Path(rd["filepath"])
-        if not path or not path.exists():  # 후처리로 확장자가 바뀐 경우 대비
-            found = sorted(
-                (p for p in MOVIES.glob(f"*[[]{info['id']}[]]*") if p.suffix in MEDIA_EXT),
-                key=lambda p: p.stat().st_mtime,
-            )
-            path = found[-1] if found else None
-        touch(job, status="done", stage="", title=info.get("title") or job.title,
-              filename=path.name if path else None, speed=None, eta=None)
+            path = None
+            for rd in info.get("requested_downloads") or []:
+                if rd.get("filepath"):
+                    path = Path(rd["filepath"])
+            if not path or not path.exists():  # 후처리로 확장자가 바뀐 경우 대비
+                found = sorted(
+                    (f for f in (work_dir or MOVIES).glob(f"*[[]{info['id']}[]]*" if not converts else "source.*")
+                     if f.suffix in MEDIA_EXT),
+                    key=lambda f: f.stat().st_mtime,
+                )
+                path = found[-1] if found else None
+            if not path:
+                raise RuntimeError("받은 파일을 찾지 못했습니다.")
+
+            if converts:
+                meta = probe(path)
+                target = p.get("target") or tier_down(min(meta["width"], meta["height"]), p["steps"])
+                if target is None:  # 원본이 이미 충분히 작음 → 그대로 저장
+                    final = Path(ydl.prepare_filename(info, outtmpl=f"%(title).80B [%(id)s] source.{path.suffix[1:]}"))
+                    final = MOVIES / final.name
+                    path.replace(final)
+                else:
+                    final = MOVIES / Path(ydl.prepare_filename(info, outtmpl=f"%(title).80B [%(id)s] {target}p.mp4")).name
+                    transcode(job, path, final, target, meta)
+                path = final
+
+        touch(job, status="done", stage="", title=info.get("title") or job.title, percent=100,
+              filename=path.name, speed=None, eta=None)
     except yt_dlp.utils.DownloadCancelled:
-        touch(job, status="cancelled", stage="", speed=None, eta=None, fragments=None)
-        cleanup_partials(job.targets)
-    except Exception as e:  # noqa: BLE001 - 어떤 오류든 화면에 보여 준다
+        touch(job, status="cancelled", stage="", speed=None, eta=None, fragments=None, percent=None)
+        cleanup_partials(MOVIES, job.targets)
+    except HTTPException as e:
+        touch(job, status="error", stage="", error=e.detail, speed=None, eta=None)
+    except yt_dlp.utils.DownloadError as e:
         touch(job, status="error", stage="", error=clean_error(e), speed=None, eta=None)
+    finally:
+        if work_dir:
+            remove_dir(work_dir)
+
+
+def remove_dir(folder: Path, tries: int = 5):
+    """작업 폴더 삭제. 취소 직후에는 .part 파일이 잠겨 있을 수 있어 잠시 뒤 다시 시도한다."""
+    gc.collect()
+    shutil.rmtree(folder, ignore_errors=True)
+    if folder.exists() and tries > 1:
+        threading.Timer(2.0, remove_dir, (folder, tries - 1)).start()
 
 
 class JobReq(BaseModel):
@@ -263,7 +467,8 @@ class JobReq(BaseModel):
 
 @app.post("/api/jobs")
 def create_job(req: JobReq):
-    selector_for(req.option)  # 잘못된 옵션은 여기서 400
+    if not (req.option in {"best", "audio"} | set(PRESETS) or re.fullmatch(r"h\d{2,5}", req.option)):
+        raise HTTPException(400, f"알 수 없는 옵션: {req.option}")
     job = Job(id=uuid.uuid4().hex[:10], url=req.url.strip(), option=req.option, title=req.title)
     touch(job)
     with state_lock:
@@ -286,6 +491,8 @@ def cancel_job(job_id: str):
     if job.status == "queued":
         touch(job, status="cancelled")
     job.cancel = True
+    if job.proc and job.proc.poll() is None:  # 변환 중이면 ffmpeg 종료
+        job.proc.kill()
     return job.public()
 
 
@@ -333,7 +540,8 @@ def list_files():
     items = [
         {"name": p.name, "size": p.stat().st_size, "mtime": p.stat().st_mtime,
          "kind": "audio" if p.suffix in {".mp3", ".m4a", ".opus", ".ogg", ".wav"} else "video"}
-        for p in MOVIES.iterdir() if p.is_file() and p.suffix.lower() in MEDIA_EXT
+        for p in MOVIES.iterdir()
+        if p.is_file() and p.suffix.lower() in MEDIA_EXT and ".converting." not in p.name
     ]
     return sorted(items, key=lambda x: x["mtime"], reverse=True)
 
@@ -359,5 +567,6 @@ def index():
 if __name__ == "__main__":
     import uvicorn
 
+    shutil.rmtree(WORK, ignore_errors=True)  # 지난 실행에서 남은 변환 작업 폴더
     print(f"movie-lab → http://{HOST}:{PORT}  (저장 위치: {MOVIES})")
     uvicorn.run(app, host=HOST, port=PORT)

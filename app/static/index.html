@@ -50,7 +50,6 @@
 
   #info { display: none; margin-top: 16px; padding: 16px; gap: 16px; }
   #info.show { display: grid; grid-template-columns: 200px 1fr; }
-  #info img { width: 100%; aspect-ratio: 16/9; object-fit: cover; border-radius: 8px; background: var(--surface-2); }
   #info .title { font-weight: 600; font-size: 16px; margin: 0 0 4px; word-break: break-word; }
   #info .meta { color: var(--muted); font-size: 13px; margin-bottom: 12px; }
   .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
@@ -61,6 +60,14 @@
   .opts label small { color: var(--muted); font-size: 11px; }
   .opts input { display: none; }
   .opts input:checked + label { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .opts input:disabled + label { opacity: .4; cursor: not-allowed; }
+  details.more { margin: -6px 0 14px; font-size: 13px; color: var(--muted); }
+  details.more summary { cursor: pointer; margin-bottom: 8px; }
+  .thumb { position: relative; aspect-ratio: 16/9; border-radius: 8px; background: var(--surface-2); overflow: hidden; }
+  .thumb::before { content: attr(data-msg); position: absolute; inset: 0; display: grid; place-items: center;
+                   color: var(--muted); font-size: 12px; }
+  .thumb img { position: relative; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb.none img { display: none; }
   @media (max-width: 560px) { #info.show { grid-template-columns: 1fr; } }
 
   .list { list-style: none; margin: 0; padding: 0; }
@@ -98,11 +105,12 @@
   <div class="msg" id="msg"></div>
 
   <section id="info" class="card">
-    <img id="thumb" alt="">
+    <div class="thumb" id="thumbBox"><img id="thumb" alt=""></div>
     <div>
       <p class="title" id="title"></p>
       <div class="meta" id="meta"></div>
       <div class="opts" id="opts"></div>
+      <details class="more" id="more"><summary>해상도 직접 고르기</summary><div class="opts" id="res"></div></details>
       <button class="primary" id="go">다운로드</button>
     </div>
   </section>
@@ -138,12 +146,16 @@ $("form").addEventListener("submit", async (e) => {
   $("lookup").disabled = true; $("lookup").textContent = "조회 중…";
   try {
     current = await api("/api/info", { method: "POST", body: JSON.stringify({ url: $("url").value }) });
-    $("thumb").src = current.thumbnail || "";
+    setThumb(current.thumbnail);
     $("title").textContent = current.title;
     $("meta").textContent = [current.extractor, current.uploader, dur(current.duration)].filter(Boolean).join(" · ");
-    $("opts").innerHTML = current.options.map((o, i) => `
-      <input type="radio" name="opt" id="o${i}" value="${esc(o.key)}" ${i === 0 ? "checked" : ""}>
-      <label for="o${i}">${esc(o.label)}<small>${esc(o.detail)}</small></label>`).join("");
+    const chip = (o, id, checked) => `
+      <input type="radio" name="opt" id="${id}" value="${esc(o.key)}" ${checked ? "checked" : ""} ${o.disabled ? "disabled" : ""}>
+      <label for="${id}" title="${o.disabled ? esc(o.detail) : ""}">${esc(o.label)}<small>${esc(o.detail)}</small></label>`;
+    $("opts").innerHTML = current.options.map((o, i) => chip(o, "o" + i, i === 0)).join("");
+    $("res").innerHTML = current.resolutions.map((o, i) => chip(o, "r" + i, false)).join("");
+    $("more").hidden = !current.resolutions.length;
+    $("more").open = false;
     $("info").classList.add("show");
   } catch (err) {
     $("msg").textContent = err.message;
@@ -151,6 +163,17 @@ $("form").addEventListener("submit", async (e) => {
     $("lookup").disabled = false; $("lookup").textContent = "조회";
   }
 });
+
+// 썸네일: 없거나 못 불러오면 깨진 아이콘 대신 안내 문구
+function setThumb(src) {
+  const box = $("thumbBox"), img = $("thumb");
+  img.onload = () => { box.classList.remove("none"); box.dataset.msg = ""; };
+  img.onerror = () => { box.classList.add("none"); box.dataset.msg = "미리보기 없음"; };
+  box.classList.add("none");
+  if (!src) { img.removeAttribute("src"); box.dataset.msg = "미리보기 없음"; return; }
+  box.dataset.msg = src.startsWith("/api/preview/") ? "미리보기 만드는 중…" : "";
+  img.src = src;
+}
 
 $("go").addEventListener("click", async () => {
   if (!current) return;
@@ -163,12 +186,13 @@ $("go").addEventListener("click", async () => {
 function renderJobs(jobs) {
   if (!jobs.length) { $("jobs").innerHTML = `<li class="empty">아직 작업이 없습니다.</li>`; return; }
   $("jobs").innerHTML = jobs.map((j) => {
-    const pct = j.total ? Math.min(100, (j.downloaded / j.total) * 100) : null;
+    const pct = j.percent;
     const active = j.status === "downloading" || j.status === "processing" || j.status === "queued";
     const sub = [
       j.stage,
       j.fragments && `조각 ${j.fragments}`,
       j.status === "downloading" && j.downloaded > 0 && `${mb(j.downloaded)} / ${mb(j.total)}`,
+      j.status === "processing" && pct != null && `${pct.toFixed(0)}%`,
       j.speed && `${(j.speed / 1048576).toFixed(2)}MB/s`,
       j.eta != null && j.status === "downloading" && `남은 ${j.eta}s`,
       j.filename,
