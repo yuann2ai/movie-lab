@@ -63,7 +63,59 @@ def extract(url: str) -> dict:
         info = ydl.extract_info(url, download=False)
     if info.get("_type") == "playlist":
         raise HTTPException(400, "재생목록 주소입니다. 영상 하나의 주소를 넣어 주세요.")
+    fill_resolutions(info)
     return info
+
+
+# ------------------------------------------------- 해상도 정보 채우기 ----
+# m3u8 조각 목록을 직접 넣으면 yt-dlp는 해상도·코덱을 모른다 (마스터 목록에만 적혀 있으므로).
+# 그럴 때 ffprobe로 스트림 앞부분을 읽어 채운다. 조회가 1~2초 늘어나는 대신 화질 표시가 정확해진다.
+
+probe_cache: dict[str, dict | None] = {}
+
+
+def ff_headers(headers: dict | None) -> list[str]:
+    if not headers:
+        return []
+    return ["-headers", "".join(f"{k}: {v}\r\n" for k, v in headers.items())]
+
+
+def probe_stream(url: str, headers: dict | None) -> dict | None:
+    if url in probe_cache:
+        return probe_cache[url]
+    cmd = ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height",
+           "-of", "json", *ff_headers(headers), url]
+    try:
+        d = json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout or "{}")
+    except (subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+    streams = d.get("streams") or []
+    v = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    result = None
+    if v or a:
+        result = {"width": (v or {}).get("width"), "height": (v or {}).get("height"),
+                  "vcodec": v["codec_name"] if v else "none", "acodec": a["codec_name"] if a else "none"}
+    probe_cache[url] = result
+    return result
+
+
+def fill_resolutions(info: dict):
+    fmts = info.get("formats") or []
+    if any(f.get("height") for f in fmts):
+        return  # 사이트가 이미 알려 줌
+    cands = [f for f in fmts if f.get("url") and f.get("vcodec") != "none"][-4:]
+    if not cands:
+        return
+    with ThreadPoolExecutor(max_workers=len(cands)) as ex:
+        results = list(ex.map(lambda f: probe_stream(f["url"], f.get("http_headers")), cands))
+    for f, r in zip(cands, results):
+        if not r:
+            continue
+        f["vcodec"], f["acodec"] = r["vcodec"], r["acodec"]
+        if r["height"]:
+            f["width"], f["height"] = r["width"], r["height"]
+            f["resolution"] = f"{r['width']}x{r['height']}"
 
 
 # ------------------------------------------------------------ 화질 계획 ----
@@ -177,11 +229,8 @@ def preview(token: str):
     if not p:
         raise HTTPException(404)
     if "jpg" not in p:
-        headers = "".join(f"{k}: {v}\r\n" for k, v in p["headers"].items())
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(p["seek"])]
-        if headers:
-            cmd += ["-headers", headers]
-        cmd += ["-i", p["url"], "-frames:v", "1", "-vf", "scale=480:-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1"]
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(p["seek"]),
+               *ff_headers(p["headers"]), "-i", p["url"], "-frames:v", "1", "-vf", "scale=480:-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1"]
         try:
             out = subprocess.run(cmd, capture_output=True, timeout=40).stdout
         except subprocess.TimeoutExpired:
@@ -436,6 +485,14 @@ def _run_job(job: Job):
                     final = MOVIES / Path(ydl.prepare_filename(info, outtmpl=f"%(title).80B [%(id)s] {target}p.mp4")).name
                     transcode(job, path, final, target, meta)
                 path = final
+            elif not p.get("audio") and not info.get("height"):
+                # yt-dlp가 해상도를 몰라 이름에 source/NA가 들어간 경우 → 실제 해상도로 바꾼다
+                meta = probe(path)
+                for token in (" source.", " unknown.", " NA."):
+                    if token in path.name and meta["width"]:
+                        renamed = path.with_name(path.name.replace(token, f" {meta['width']}x{meta['height']}.", 1))
+                        path = path.replace(renamed)
+                        break
 
         touch(job, status="done", stage="", title=info.get("title") or job.title, percent=100,
               filename=path.name, speed=None, eta=None)
