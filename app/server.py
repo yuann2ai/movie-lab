@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import glob
 import json
 import re
 import shutil
@@ -30,8 +31,6 @@ MOVIES.mkdir(exist_ok=True)
 
 HOST, PORT = "127.0.0.1", 8765
 MEDIA_EXT = {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".opus", ".ogg", ".wav"}
-# 해상도를 넣어야 같은 영상을 다른 화질로 받을 때 "이미 받음"으로 건너뛰지 않는다
-OUT_TEMPLATE = "%(title).80B [%(id)s] %(resolution|source)s.%(ext)s"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # 화질 단계 (짧은 변 기준 픽셀). 중화질 = 원본보다 한 단계 아래, 저화질 = 두 단계 아래
 TIERS = [2160, 1440, 1080, 720, 480, 360, 240, 144]
@@ -296,6 +295,7 @@ class Job:
     url: str
     option: str
     title: str = ""
+    name: str = ""  # 사용자가 고친 제목 → 파일 이름에 사용
     status: str = "queued"  # queued | downloading | processing | done | error | cancelled
     stage: str = ""
     downloaded: int = 0
@@ -427,7 +427,7 @@ def _run_job(job: Job):
                     job,
                     status="downloading",
                     video_id=inf.get("id") or job.video_id,
-                    title=inf.get("title") or job.title,
+                    title=job.title if job.name else (inf.get("title") or job.title),
                     stage=inf.get("format_id") or "",
                     downloaded=done,
                     total=total,
@@ -444,11 +444,11 @@ def _run_job(job: Job):
                 touch(job, status="processing", stage=d.get("postprocessor") or "후처리", percent=None)
 
         if p.get("audio"):
-            outtmpl = OUT_TEMPLATE.replace("%(resolution|source)s", "audio")
+            outtmpl = name_tmpl(job, "audio") + ".%(ext)s"
         elif converts:
             outtmpl = "source.%(ext)s"
         else:
-            outtmpl = OUT_TEMPLATE
+            outtmpl = name_tmpl(job, "%(resolution|source)s") + ".%(ext)s"
         opts = base_opts() | {
             "format": p["format"],
             "paths": {"home": str(work_dir or MOVIES)},
@@ -465,9 +465,11 @@ def _run_job(job: Job):
                 if rd.get("filepath"):
                     path = Path(rd["filepath"])
             if not path or not path.exists():  # 후처리로 확장자가 바뀐 경우 대비
+                pattern = ("source.*" if converts
+                           else f"{glob.escape(job.name)} [[]*" if job.name
+                           else f"*[[]{glob.escape(info['id'])}[]]*")
                 found = sorted(
-                    (f for f in (work_dir or MOVIES).glob(f"*[[]{info['id']}[]]*" if not converts else "source.*")
-                     if f.suffix in MEDIA_EXT),
+                    (f for f in (work_dir or MOVIES).glob(pattern) if f.suffix in MEDIA_EXT),
                     key=lambda f: f.stat().st_mtime,
                 )
                 path = found[-1] if found else None
@@ -478,24 +480,22 @@ def _run_job(job: Job):
                 meta = probe(path)
                 target = p.get("target") or tier_down(min(meta["width"], meta["height"]), p["steps"])
                 if target is None:  # 원본이 이미 충분히 작음 → 그대로 저장
-                    final = Path(ydl.prepare_filename(info, outtmpl=f"%(title).80B [%(id)s] source.{path.suffix[1:]}"))
-                    final = MOVIES / final.name
+                    res = f"{meta['width']}x{meta['height']}" if meta["width"] else "source"
+                    final = MOVIES / Path(ydl.prepare_filename(info, outtmpl=name_tmpl(job, res) + path.suffix)).name
                     path.replace(final)
                 else:
-                    final = MOVIES / Path(ydl.prepare_filename(info, outtmpl=f"%(title).80B [%(id)s] {target}p.mp4")).name
+                    final = MOVIES / Path(ydl.prepare_filename(info, outtmpl=name_tmpl(job, f"{target}p") + ".mp4")).name
                     transcode(job, path, final, target, meta)
                 path = final
             elif not p.get("audio") and not info.get("height"):
-                # yt-dlp가 해상도를 몰라 이름에 source/NA가 들어간 경우 → 실제 해상도로 바꾼다
+                # yt-dlp가 해상도를 몰라 이름 끝에 source/NA가 들어간 경우 → 실제 해상도로 바꾼다
                 meta = probe(path)
-                for token in (" source.", " unknown.", " NA."):
-                    if token in path.name and meta["width"]:
-                        renamed = path.with_name(path.name.replace(token, f" {meta['width']}x{meta['height']}.", 1))
-                        path = path.replace(renamed)
-                        break
+                stem = re.sub(r"(?:source|unknown|NA)(\]?)$", f"{meta['width']}x{meta['height']}\\1", path.stem)
+                if meta["width"] and stem != path.stem:
+                    path = path.replace(path.with_name(stem + path.suffix))
 
-        touch(job, status="done", stage="", title=info.get("title") or job.title, percent=100,
-              filename=path.name, speed=None, eta=None)
+        touch(job, status="done", stage="", percent=100, filename=path.name, speed=None, eta=None,
+              title=job.title if job.name else (info.get("title") or job.title))
     except yt_dlp.utils.DownloadCancelled:
         touch(job, status="cancelled", stage="", speed=None, eta=None, fragments=None, percent=None)
         cleanup_partials(MOVIES, job.targets)
@@ -516,17 +516,36 @@ def remove_dir(folder: Path, tries: int = 5):
         threading.Timer(2.0, remove_dir, (folder, tries - 1)).start()
 
 
+def name_tmpl(job: Job, res: str) -> str:
+    """파일 이름 템플릿(확장자 제외).
+
+    사용자가 제목을 고쳤으면 '<고친 제목> [해상도]', 아니면 '<원래 제목> [ID] 해상도'.
+    """
+    if job.name:
+        return f"{job.name.replace('%', '%%')} [{res}]"
+    return f"%(title).80B [%(id)s] {res}"
+
+
+def clean_name(name: str) -> str:
+    """파일 이름으로 쓸 수 없는 문자(\\ / : * ? \" < > | 등)를 바꾸고 길이를 제한한다."""
+    name = yt_dlp.utils.sanitize_filename(name.strip()).strip(" .")
+    return name[:120].rstrip(" .")
+
+
 class JobReq(BaseModel):
     url: str
     option: str = "best"
     title: str = ""
+    name: str = ""  # 사용자가 고친 제목 (비어 있으면 원래 제목 사용)
 
 
 @app.post("/api/jobs")
 def create_job(req: JobReq):
     if not (req.option in {"best", "audio"} | set(PRESETS) or re.fullmatch(r"h\d{2,5}", req.option)):
         raise HTTPException(400, f"알 수 없는 옵션: {req.option}")
-    job = Job(id=uuid.uuid4().hex[:10], url=req.url.strip(), option=req.option, title=req.title)
+    name = clean_name(req.name)
+    job = Job(id=uuid.uuid4().hex[:10], url=req.url.strip(), option=req.option,
+              title=name or req.title, name=name)
     touch(job)
     with state_lock:
         jobs[job.id] = job

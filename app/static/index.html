@@ -50,7 +50,15 @@
 
   #info { display: none; margin-top: 16px; padding: 16px; gap: 16px; }
   #info.show { display: grid; grid-template-columns: 200px 1fr; }
-  #info .title { font-weight: 600; font-size: 16px; margin: 0 0 4px; word-break: break-word; }
+  .name-edit { display: flex; align-items: center; gap: 4px; }
+  #title {
+    flex: 1; min-width: 0; font-family: inherit; font-size: 16px; font-weight: 600; line-height: 1.4; color: inherit;
+    background: transparent; border: 1px dashed var(--line); border-radius: 6px; padding: 3px 6px; margin-left: -7px;
+  }
+  #title:hover { border-style: solid; }
+  #title:focus { outline: none; border-color: var(--accent); background: var(--bg); }
+  .hint { color: var(--muted); font-size: 11px; margin: 0 0 6px; }
+  .hint b { color: var(--accent); font-weight: 600; }
   #info .meta { color: var(--muted); font-size: 13px; margin-bottom: 12px; }
   .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
   .opts label {
@@ -107,7 +115,11 @@
   <section id="info" class="card">
     <div class="thumb" id="thumbBox"><img id="thumb" alt=""></div>
     <div>
-      <p class="title" id="title"></p>
+      <label class="name-edit">
+        <input id="title" type="text" spellcheck="false" autocomplete="off" title="저장할 파일 이름 — 고쳐 쓸 수 있습니다">
+        <button type="button" class="ghost" id="resetName" hidden title="원래 제목으로">되돌리기</button>
+      </label>
+      <div class="hint" id="nameHint">저장할 파일 이름 · 고쳐 쓸 수 있습니다</div>
       <div class="meta" id="meta"></div>
       <div class="opts" id="opts"></div>
       <details class="more" id="more"><summary>해상도 직접 고르기</summary><div class="opts" id="res"></div></details>
@@ -147,7 +159,7 @@ $("form").addEventListener("submit", async (e) => {
   try {
     current = await api("/api/info", { method: "POST", body: JSON.stringify({ url: $("url").value }) });
     setThumb(current.thumbnail);
-    $("title").textContent = current.title;
+    $("title").value = current.title || "";
     $("meta").textContent = [current.extractor, current.uploader, dur(current.duration)].filter(Boolean).join(" · ");
     const chip = (o, id, checked) => `
       <input type="radio" name="opt" id="${id}" value="${esc(o.key)}" ${checked ? "checked" : ""} ${o.disabled ? "disabled" : ""}>
@@ -156,6 +168,7 @@ $("form").addEventListener("submit", async (e) => {
     $("res").innerHTML = current.resolutions.map((o, i) => chip(o, "r" + i, false)).join("");
     $("more").hidden = !current.resolutions.length;
     $("more").open = false;
+    updateNameHint();
     $("info").classList.add("show");
   } catch (err) {
     $("msg").textContent = err.message;
@@ -175,11 +188,39 @@ function setThumb(src) {
   img.src = src;
 }
 
+// 제목 고치기: 원래 제목과 다르면 그 이름으로 저장
+const editedName = () => {
+  const v = $("title").value.trim();
+  return v && current && v !== current.title ? v : "";
+};
+// 고른 화질에 따라 파일 이름 뒤에 붙을 부분 (서버의 name_tmpl과 같은 규칙)
+function nameSuffix() {
+  const el = document.querySelector("input[name=opt]:checked");
+  const o = el && [...current.options, ...current.resolutions].find((x) => x.key === el.value);
+  if (!o) return ".mp4";
+  if (o.key === "audio") return " [audio].mp3";
+  const conv = o.detail.match(/(\d+)p로 변환/);
+  if (conv) return ` [${conv[1]}p].mp4`;
+  const res = o.detail.match(/^(\d+)×(\d+)/);
+  return res ? ` [${res[1]}x${res[2]}].mp4` : ".mp4";
+}
+function updateNameHint() {
+  const edited = !!editedName();
+  $("resetName").hidden = !edited;
+  $("nameHint").innerHTML = edited
+    ? `<b>고친 이름으로 저장</b> · ${esc($("title").value.trim() + nameSuffix())}`
+    : "저장할 파일 이름 · 클릭해서 고쳐 쓸 수 있습니다";
+}
+$("title").addEventListener("input", updateNameHint);
+document.addEventListener("change", (e) => { if (e.target.name === "opt" && current) updateNameHint(); });
+$("title").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("go").click(); } });
+$("resetName").addEventListener("click", () => { $("title").value = current.title || ""; updateNameHint(); });
+
 $("go").addEventListener("click", async () => {
   if (!current) return;
   const option = document.querySelector("input[name=opt]:checked").value;
   try {
-    await api("/api/jobs", { method: "POST", body: JSON.stringify({ url: current.webpage_url, option, title: current.title }) });
+    await api("/api/jobs", { method: "POST", body: JSON.stringify({ url: current.webpage_url, option, title: current.title, name: editedName() }) });
   } catch (err) { $("msg").textContent = err.message; }
 });
 
