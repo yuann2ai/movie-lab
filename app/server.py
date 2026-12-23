@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import gc
 import glob
+import hashlib
 import json
 import re
 import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -32,6 +34,8 @@ MOVIES.mkdir(exist_ok=True)
 HOST, PORT = "127.0.0.1", 8765
 MEDIA_EXT = {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".opus", ".ogg", ".wav"}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# ffmpeg/ffprobe 출력은 UTF-8. Windows 기본(cp949)으로 읽으면 한글·특수문자 경로가 깨진다
+UTF8 = {"text": True, "encoding": "utf-8", "errors": "replace"}
 # 화질 단계 (짧은 변 기준 픽셀). 중화질 = 원본보다 한 단계 아래, 저화질 = 두 단계 아래
 TIERS = [2160, 1440, 1080, 720, 480, 360, 240, 144]
 PRESETS = {"medium": (1, "중화질"), "low": (2, "저화질")}
@@ -62,8 +66,36 @@ def extract(url: str) -> dict:
         info = ydl.extract_info(url, download=False)
     if info.get("_type") == "playlist":
         raise HTTPException(400, "재생목록 주소입니다. 영상 하나의 주소를 넣어 주세요.")
+    tidy_generic(info)
     fill_resolutions(info)
     return info
+
+
+MEDIA_SUFFIX = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|ts)$", re.I)
+
+
+def is_generic(info: dict) -> bool:
+    return (info.get("extractor_key") or info.get("extractor") or "").lower() == "generic"
+
+
+def page_url(info: dict) -> str:
+    return info.get("webpage_url") or info.get("original_url") or ""
+
+
+def tidy_generic(info: dict):
+    """Generic 추출기는 주소 끝에서 마지막 점 앞까지를 ID·제목으로 쓴다.
+    `master.m3u8?jwt=aaa.bbb.ccc`처럼 토큰에 점이 있으면 토큰이 통째로 ID·제목에 들어가므로 쿼리를 뗀다.
+    주소에서 나온 값만 고친다: 페이지 제목("What is Python?")은 `?`가 있어도 그대로 둔다."""
+    if not is_generic(info):
+        return
+    # yt-dlp의 _generic_id와 같은 방식으로 주소 끝부분을 만든다
+    tail = urllib.parse.unquote(page_url(info).rstrip("/").split("/")[-1])
+    if "?" not in tail:
+        return
+    for key in ("id", "title"):
+        v = info.get(key)
+        if isinstance(v, str) and "?" in v and tail.startswith(v):
+            info[key] = MEDIA_SUFFIX.sub("", v.split("?")[0]) or "video"
 
 
 # ------------------------------------------------- 해상도 정보 채우기 ----
@@ -85,7 +117,7 @@ def probe_stream(url: str, headers: dict | None) -> dict | None:
     cmd = ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height",
            "-of", "json", *ff_headers(headers), url]
     try:
-        d = json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout or "{}")
+        d = json.loads(subprocess.run(cmd, capture_output=True, timeout=20, **UTF8).stdout or "{}")
     except (subprocess.TimeoutExpired, json.JSONDecodeError):
         return None
     streams = d.get("streams") or []
@@ -296,6 +328,8 @@ class Job:
     option: str
     title: str = ""
     name: str = ""  # 사용자가 고친 제목 → 파일 이름에 사용
+    file_id: str = ""  # 파일 이름에 넣을 짧은 영상 ID (short_id)
+    file_title: str = ""  # 파일 이름에 넣을 정리된 제목
     status: str = "queued"  # queued | downloading | processing | done | error | cancelled
     stage: str = ""
     downloaded: int = 0
@@ -357,7 +391,7 @@ def probe(path: Path) -> dict:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
          "stream=width,height:format=duration", "-of", "json", str(path)],
-        capture_output=True, text=True, check=True,
+        capture_output=True, check=True, **UTF8,
     ).stdout
     d = json.loads(out)
     s = (d.get("streams") or [{}])[0]
@@ -374,7 +408,7 @@ def transcode(job: Job, src: Path, dst: Path, target: int, meta: dict):
            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
            "-progress", "pipe:1", "-nostats", str(tmp)]
     touch(job, status="processing", stage=f"{target}p로 변환", percent=0, speed=None, eta=None, fragments=None)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **UTF8)
     job.proc = proc
     for line in proc.stdout:
         if line.startswith("out_time_us=") and meta["duration"]:
@@ -408,6 +442,10 @@ def _run_job(job: Job):
     work_dir: Path | None = None
     try:
         info = extract(job.url)
+        job.file_id = short_id(info)
+        job.file_title = file_title(info)
+        if not job.name:  # 화면에는 원래 제목(정리 전)을 보여 준다. 다운로드용 재추출 결과에는 토큰이 다시 들어 있어 쓰지 않는다
+            touch(job, title=info.get("title") or job.title)
         p = plan(info, job.option)
         if p["format"] is None:
             raise RuntimeError(p["detail"])
@@ -427,7 +465,6 @@ def _run_job(job: Job):
                     job,
                     status="downloading",
                     video_id=inf.get("id") or job.video_id,
-                    title=job.title if job.name else (inf.get("title") or job.title),
                     stage=inf.get("format_id") or "",
                     downloaded=done,
                     total=total,
@@ -467,7 +504,7 @@ def _run_job(job: Job):
             if not path or not path.exists():  # 후처리로 확장자가 바뀐 경우 대비
                 pattern = ("source.*" if converts
                            else f"{glob.escape(job.name)} [[]*" if job.name
-                           else f"*[[]{glob.escape(info['id'])}[]]*")
+                           else f"*[[]{glob.escape(job.file_id)}[]]*")
                 found = sorted(
                     (f for f in (work_dir or MOVIES).glob(pattern) if f.suffix in MEDIA_EXT),
                     key=lambda f: f.stat().st_mtime,
@@ -494,8 +531,7 @@ def _run_job(job: Job):
                 if meta["width"] and stem != path.stem:
                     path = path.replace(path.with_name(stem + path.suffix))
 
-        touch(job, status="done", stage="", percent=100, filename=path.name, speed=None, eta=None,
-              title=job.title if job.name else (info.get("title") or job.title))
+        touch(job, status="done", stage="", percent=100, filename=path.name, speed=None, eta=None)
     except yt_dlp.utils.DownloadCancelled:
         touch(job, status="cancelled", stage="", speed=None, eta=None, fragments=None, percent=None)
         cleanup_partials(MOVIES, job.targets)
@@ -523,7 +559,45 @@ def name_tmpl(job: Job, res: str) -> str:
     """
     if job.name:
         return f"{job.name.replace('%', '%%')} [{res}]"
-    return f"%(title).80B [%(id)s] {res}"
+    # 제목·ID는 다운로드 전에 정리해 둔 값을 글자 그대로 넣는다 (다운로드용 재추출 결과에는 토큰이 다시 들어 있음)
+    esc = lambda s: s.replace("%", "%%")  # noqa: E731
+    return f"{esc(job.file_title)} [{esc(job.file_id)}] {res}"
+
+
+def file_title(info: dict) -> str:
+    """파일 이름에 넣을 정리된 제목 (name_tmpl에서 사용)."""
+    return clean_name(info.get("title") or "video")[:80].rstrip(" .") or "video"
+
+
+# 요청마다 바뀌는 서명·만료 파라미터. 영상 ID 해시에서 빼서 토큰만 바뀐 같은 영상은 같은 ID가 되게 한다
+TOKEN_KEYS = {
+    "jwt", "token", "access_token", "auth", "sig", "signature", "hmac", "h", "hash", "md5",
+    "e", "exp", "expire", "expires", "expiry", "ttl", "st", "sec", "nonce", "policy",
+    "key-pair-id", "hdnts", "hdnea", "x-amz-signature", "x-amz-credential", "x-amz-date",
+    "x-amz-expires", "x-amz-security-token", "x-amz-signedheaders", "x-amz-algorithm",
+}
+
+
+def short_id(info: dict) -> str:
+    """파일 이름에 넣을 짧은 영상 ID.
+
+    Generic 추출기(사이트 전용 추출기가 없는 주소)는 주소 끝부분을 ID로 쓰므로
+    `master.m3u8?jwt=…`처럼 토큰이 통째로 들어가 Windows 경로 길이(260자)를 넘는다.
+    → 쿼리를 떼고, 강의마다 이름이 같아지지 않게(`master`, `index` …) 주소의 짧은 해시를 붙인다.
+    해시에는 호스트·경로와 토큰이 아닌 쿼리(`?v=1` 등)를 넣는다.
+    40자가 넘는 ID는 자르지 않고 앞부분 + 전체 ID의 해시로 줄인다 (앞이 같은 다른 영상과 겹치지 않게).
+    """
+    sha = lambda s: hashlib.sha1(s.encode()).hexdigest()[:8]  # noqa: E731
+    vid = str(info.get("id") or "video")
+    if is_generic(info):
+        u = urllib.parse.urlsplit(page_url(info))
+        keep = sorted((k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+                      if k.lower() not in TOKEN_KEYS)
+        key = u.netloc + u.path + ("?" + urllib.parse.urlencode(keep) if keep else "")
+        base = MEDIA_SUFFIX.sub("", vid.split("?")[0]) or "video"
+        vid = f"{base[:30]}-{sha(key)}"
+    vid = yt_dlp.utils.sanitize_filename(vid)
+    return vid if len(vid) <= 40 else f"{vid[:31]}-{sha(vid)}"
 
 
 def clean_name(name: str) -> str:
