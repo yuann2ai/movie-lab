@@ -51,6 +51,101 @@ app/
 movies/              받은 파일 (git 제외)
 ```
 
+### 동작 그림
+
+**전체 구조**
+
+```mermaid
+flowchart LR
+    UI["브라우저 화면<br/>static/index.html"]
+
+    subgraph Server["server.py (FastAPI, 127.0.0.1:8765)"]
+        API["조회 · 작업 · 파일 API"]
+        Pool["작업 실행기<br/>동시에 2개"]
+        Store[("작업 목록<br/>메모리")]
+        SSE["실시간 상태 (SSE)"]
+    end
+
+    YDL["yt-dlp"]
+    FF["ffmpeg / ffprobe"]
+    Site["영상 사이트 · m3u8"]
+    Disk[("movies/")]
+
+    UI -->|요청| API
+    API -->|작업 등록| Pool
+    Pool -->|진행률| Store
+    Store --> SSE
+    SSE -->|상태 전송| UI
+    API -->|조회| YDL
+    API -->|해상도 확인 · 미리보기| FF
+    Pool -->|다운로드| YDL
+    Pool -->|변환| FF
+    YDL <--> Site
+    FF <--> Site
+    YDL --> Disk
+    FF --> Disk
+    API <-->|재생 · 저장 · 삭제| Disk
+```
+
+**주소 조회**
+
+```mermaid
+flowchart TD
+    A["주소 입력"] --> B["yt-dlp로 영상 정보 조회"]
+    B --> C{"재생목록인가?"}
+    C -->|예| X["오류 안내"]
+    C -->|아니오| D["주소에서 나온 제목·ID의 토큰 제거"]
+    D --> E{"해상도 정보가 있나?"}
+    E -->|없음| F["ffprobe로 해상도·코덱 확인"]
+    E -->|있음| G["화질 옵션 계산"]
+    F --> G
+    G --> H{"썸네일이 있나?"}
+    H -->|있음| I["썸네일 표시"]
+    H -->|없음| J["ffmpeg로 프레임 하나를 뽑아 표시"]
+```
+
+**다운로드**
+
+```mermaid
+flowchart TD
+    A["작업 시작"] --> B["영상 정보 다시 조회<br/>파일 이름·받는 방법 결정"]
+    B --> C{"고른 화질"}
+    C -->|"소리만"| D["소리를 받아 mp3로 변환"]
+    C -->|"최고 화질, 또는 사이트가<br/>그 화질을 주는 경우"| E["movies/에 바로 받기"]
+    C -->|"사이트에 없는 중·저화질"| F["임시 폴더에 원본 받기"]
+    E --> G["해상도를 몰랐으면<br/>파일 이름에 실제 해상도 넣기"]
+    F --> H{"원본이 이미<br/>충분히 작은가?"}
+    H -->|예| I["그대로 movies/로 옮기기"]
+    H -->|아니오| J["ffmpeg로 줄여서 movies/에 저장"]
+    D --> Z["완료"]
+    G --> Z
+    I --> Z
+    J --> Z
+```
+
+**작업 상태**
+
+```mermaid
+stateDiagram-v2
+    state "대기 (queued)" as queued
+    state "받는 중 (downloading)" as downloading
+    state "처리 중 (processing)" as processing
+    state "완료 (done)" as done
+    state "취소 (cancelled)" as cancelled
+    state "오류 (error)" as error
+
+    [*] --> queued
+    queued --> downloading
+    downloading --> processing: 합치기 · 변환
+    downloading --> done
+    processing --> done
+    queued --> cancelled
+    downloading --> cancelled
+    processing --> cancelled
+    downloading --> error
+    processing --> error
+```
+
 ### API
 
 | 메서드 | 경로 | 설명 |
